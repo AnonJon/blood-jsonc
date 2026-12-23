@@ -1,0 +1,7 @@
+/// `jsonc`: reads JSON with comments and trailing commas, and edits it without losing them.
+/// Pure Blood: `caps: []`, no FFI.
+Package {
+    name: "jsonc"
+    version: "0.1.0"
+    caps: []
+}

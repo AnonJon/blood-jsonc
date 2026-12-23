@@ -1,0 +1,308 @@
+namespace jsonc
+
+priv const CONFIG: str = """
+    {
+      // Where to listen.
+      "name": "api", // public name
+      "port": 8080, /* default */
+      "tags": ["a", "b"],
+      "db": {
+        "host": "x" // primary
+      }
+    }
+    """
+
+test "set replaces a value and nothing else" {
+    assert set(CONFIG, [.Key("port")], 9000u64)? == CONFIG.replace("8080", "9000")
+    assert set(CONFIG, [.Key("db"), .Key("host")], "y")? == CONFIG.replace("\"x\"", "\"y\"")
+    assert set(CONFIG, [.Key("tags"), .Index(1)], "c")? == CONFIG.replace("\"b\"", "\"c\"")
+    assert set("/* a */ 1 // b", [], true)? == "/* a */ true // b"
+}
+
+test "set adds a missing key on its own line" {
+    assert set(CONFIG, [.Key("db"), .Key("port")], 5432u64)?
+        == CONFIG.replace("\"x\" // primary\n", "\"x\", // primary\n    \"port\": 5432\n")
+    assert set("{\r\n\t\"a\": 1\r\n}", [.Key("b")], 2u64)? == "{\r\n\t\"a\": 1,\r\n\t\"b\": 2\r\n}"
+}
+
+test "set adds missing objects on the way" {
+    assert set("{\n  \"a\": 1\n}", [.Key("b"), .Key("c")], 2u64)? == "{\n  \"a\": 1,\n  \"b\": {\n    \"c\": 2\n  }\n}"
+    assert set("{}", [.Key("a"), .Index(0), .Key("b")], 1u64)? == "{\"a\": [{\"b\": 1}]}"
+}
+
+test "set follows the style around it" {
+    // A trailing comma stays one.
+    assert set("[\n  1,\n]", [.Index(1)], 2u64)? == "[\n  1,\n  2,\n]"
+    assert set("[1, 2]", [.Index(2)], 3u64)? == "[1, 2, 3]"
+    assert set("[1,2]", [.Index(2)], 3u64)? == "[1,2,3]"
+    assert set("{\"a\":1}", [.Key("b")], 2u64)? == "{\"a\":1,\"b\":2}"
+    assert set("{\"a\": 1}", [.Key("b")], 2u64)? == "{\"a\": 1, \"b\": 2}"
+}
+
+@derive(std.Json)
+struct Db { host: str, port: u64, tags: Vec<str>, extra: Vec<Vec<u64>> }
+
+priv fn db() -> Db { Db { host: "a{b", port: 1, tags: ["x", "y"], extra: [[], [1, 2]] } }
+
+test "new values are spread over lines where the text is" {
+    assert set("{\n  \"a\": 1,\n}", [.Key("db")], db())? == """
+        {
+          "a": 1,
+          "db": {
+            "host": "a{b",
+            "port": 1,
+            "tags": ["x", "y"],
+            "extra": [
+              [],
+              [1, 2]
+            ]
+          },
+        }
+        """
+    // Replacing follows the member's own line, and keeps what comes after.
+    assert set("{\r\n\t\"a\": 1 // c\r\n}", [.Key("a")], Pair { l: 1, r: [] })?
+        == "{\r\n\t\"a\": {\r\n\t\t\"l\": 1,\r\n\t\t\"r\": []\r\n\t} // c\r\n}"
+    // The value was spread, though it shares its first line.
+    assert set("[{\n  \"l\": 1\n}]", [.Index(0)], Pair { l: 2, r: [] })? == "[{\n  \"l\": 2,\n  \"r\": []\n}]"
+}
+
+@derive(std.Json)
+struct Pair { l: u64, r: Vec<str> }
+
+test "new values stay on one line where the text does" {
+    assert set("{\"a\": 1}\n", [.Key("b")], Pair { l: 1, r: [] })? == "{\"a\": 1, \"b\": {\"l\":1,\"r\":[]}}\n"
+    assert set("{\"a\": 1}\n", [.Key("a")], Pair { l: 1, r: [] })? == "{\"a\": {\"l\":1,\"r\":[]}}\n"
+}
+
+test "an empty container on its own line opens up" {
+    assert set("{\n  \"a\": {} // c\n}", [.Key("a"), .Key("b")], Pair { l: 1, r: ["x"] })? == """
+        {
+          "a": {
+            "b": {
+              "l": 1,
+              "r": ["x"]
+            }
+          } // c
+        }
+        """
+    assert set("{\n  \"a\": [],\n}", [.Key("a"), .Index(0)], "x")? == "{\n  \"a\": [\"x\"],\n}"
+}
+
+test "a list that is too long for one line is spread" {
+    let fits = [100000u64 for _ in 0..9]
+    let long = [100000u64 for _ in 0..10]
+    assert set("[\n]", [.Index(0)], fits)?.split("\n").len() == 3
+    assert set("[\n]", [.Index(0)], long)?.split("\n").len() == 14
+}
+
+test "set fills an empty container" {
+    assert set("{}", [.Key("a")], 1u64)? == "{\"a\": 1}"
+    assert set("{ }", [.Key("a")], 1u64)? == "{\"a\": 1}"
+    assert set("{\n}", [.Key("a")], 1u64)? == "{\n  \"a\": 1\n}"
+    assert set("{/* c */}", [.Key("a")], 1u64)? == "{/* c */ \"a\": 1}"
+    assert set("{\n    // none yet\n}", [.Key("a")], 1u64)? == "{\n    // none yet\n  \"a\": 1\n}"
+    assert set("{\n    \"a\": {\n    }\n}", [.Key("a"), .Key("b")], 1u64)?
+        == "{\n    \"a\": {\n        \"b\": 1\n    }\n}"
+}
+
+test "set never writes into a comment" {
+    assert set("[1 // one, two\n]", [.Index(1)], 2u64)? == "[1, // one, two\n  2\n]"
+    assert set("[1 /* a\n b */ ]", [.Index(1)], 2u64)? == "[1, /* a\n b */ 2 ]"
+    assert set("[1 /* , */ , /* ] */]", [.Index(1)], 2u64)? == "[1 /* , */ , /* ] */ 2,]"
+}
+
+test "remove takes the comma and the empty line" {
+    assert remove(CONFIG, [.Key("tags")])? == CONFIG.replace("  \"tags\": [\"a\", \"b\"],\n", "")
+    assert remove("{\n  \"a\": 1,\n  \"b\": 2\n}", [.Key("b")])? == "{\n  \"a\": 1\n}"
+    assert remove("{\n  \"a\": 1,\n  \"b\": 2,\n}", [.Key("b")])? == "{\n  \"a\": 1,\n}"
+    assert remove("{\n  \"a\": 1\n}", [.Key("a")])? == "{\n}"
+    assert remove("[1, 2, 3]", [.Index(0)])? == "[2, 3]"
+    assert remove("[1, 2, 3]", [.Index(1)])? == "[1, 3]"
+    assert remove("[1, 2, 3]", [.Index(2)])? == "[1, 2]"
+    assert remove("[1, 2,\n 3]", [.Index(1)])? == "[1,\n 3]"
+    assert remove("[1]", [.Index(0)])? == "[]"
+}
+
+test "remove keeps the comments around it" {
+    assert remove(CONFIG, [.Key("port")])? == CONFIG.replace("\"port\": 8080, ", "")
+    assert remove(CONFIG, [.Key("db"), .Key("host")])? == CONFIG.replace("\"x\" // ", "// ").replace("\"host\": ", "")
+    assert remove("[1, // one\n 2]", [.Index(1)])? == "[1 // one\n ]"
+    assert remove("[1 /* a */, 2]", [.Index(0)])? == "[/* a */ 2]"
+}
+
+test "keys are compared unescaped and written escaped" {
+    assert set("{\"a\\u0062\": 1}", [.Key("ab")], 2u64)? == "{\"a\\u0062\": 2}"
+    assert set("{}", [.Key("q\"\\é")], 1u64)? == "{\"q\\\"\\\\é\": 1}"
+}
+
+priv fn set_error(text: str, path: [Step]) -> Option<BadPath> fails { Unclosed, std.json.Bad } {
+    let _ = try { set(text, path, 0u64)? } catch {
+        BadPath.Missing { step } => { return .Some(BadPath.Missing { step }) },
+        BadPath.Mismatch { step } => { return .Some(BadPath.Mismatch { step }) },
+        BadPath.Duplicate { at } => { return .Some(BadPath.Duplicate { at }) },
+        _ => ?,
+    }
+    .None
+}
+
+priv fn removes(text: str, path: [Step]) -> bool {
+    let _ = try { remove(text, path)? } catch {
+            Unclosed { .. } | std.json.Bad { .. } | BadPath.Missing { .. } | BadPath.Mismatch { .. } | BadPath.Duplicate { .. } => { return false }
+        }
+    true
+}
+
+test "paths that do not fit are errors" {
+    assert set_error("[1]", [.Index(2)])? == .Some(BadPath.Missing { step: 0 })
+    assert set_error("{}", [.Key("a"), .Index(1)])? == .Some(BadPath.Missing { step: 1 })
+    assert set_error("{\"a\": 1}", [.Key("a"), .Key("b")])? == .Some(BadPath.Mismatch { step: 1 })
+    assert set_error("[1]", [.Key("a")])? == .Some(BadPath.Mismatch { step: 0 })
+    assert set_error("{\"a\": 1, \"a\": 2}", [.Key("a")])? == .Some(BadPath.Duplicate { at: 9 })
+    assert !removes("{}", [.Key("a")])
+    assert !removes("[]", [.Index(0)])
+    assert !removes("1", [])
+}
+
+test "broken text is refused, not edited" {
+    for text in ["", "{", "[1", "{\"a\" 1}", "{} {}", "[1,,2]", "[1] x", "{\"a\": 1 /*", "// only"] {
+        let ok = true
+        let _ = try { set(text, [.Key("a")], 1u64)? } catch {
+            Unclosed { .. } | std.json.Bad { .. } | BadPath.Missing { .. } | BadPath.Mismatch { .. } | BadPath.Duplicate { .. } => { ok = false; "" }
+        }
+        assert !ok
+        assert !removes(text, [.Key("a")])
+    }
+}
+
+// Random edits are checked against the same edit made to the parsed value.
+priv fn parsed(text: str) -> std.json.Value fails { Unclosed, std.json.Bad } { std.json.Value.parse(to_json(text)?)? }
+
+/// `v` with the value at `path[i..]` replaced by `new`, or removed if `new` is `None`.
+priv fn model(v: std.json.Value, path: [Step], i: u64, new: Option<std.json.Value>) -> std.json.Value {
+    if i == path.len() { return new.clone() ?? v.clone() }
+    let drop = new.is_none() && i + 1 == path.len()
+    match path[i] {
+        .Index(at) => {
+            let .List(items) = v else { return v.clone() }
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for k in 0..items.len() {
+                if k != at { out.push(items[k].clone()) } else if !drop { out.push(model(items[k], path, i + 1, new)) }
+            }
+            if at == items.len() { out.push(new.clone() ?? .Null) }
+            .List { items: move out }
+        },
+        .Key(name) => {
+            let .Object { keys, values } = v else { return v.clone() }
+            let ks: buf<str> = std.buf.new<str>()
+            let vs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let seen = false
+            for k in 0..keys.len() {
+                let hit = keys[k] == name
+                seen = seen || hit
+                if hit && drop { continue }
+                ks.push(keys[k].clone())
+                vs.push(if hit { model(values[k], path, i + 1, new) } else { values[k].clone() })
+            }
+            if !seen {
+                ks.push(name.clone())
+                vs.push(new.clone() ?? .Null)
+            }
+            .Object { keys: move ks, values: move vs }
+        },
+    }
+}
+
+/// The comments in `text`, end to end.
+priv fn comments(text: str) -> str fails { Unclosed } {
+    let src: [u8] = text
+    let out = ""
+    let i: u64 = 0
+    while i < src.len() {
+        if src[i] == '"' {
+            i = string_end(src, i)
+        } else if src[i] == '/' {
+            let end = if src[i + 1] == '/' { line_end(src, i) } else { block_end(src, i)? }
+            out.push(text[i..end])
+            i = end
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+/// A random path into `v`: to something there, or with `add`, to a new last member of a container.
+priv fn random_path(mut s: u64, v: std.json.Value, add: bool) -> Option<Vec<Step>> {
+    let path: Vec<Step> = []
+    let at = v.clone()
+    loop {
+        let stop = next(mut s, 3) == 0
+        match at.clone() {
+            .List(items) => {
+                if add && (stop || items.len() == 0) { path.push(.Index(items.len())); return .Some(move path) }
+                if items.len() == 0 { break }
+                let k = next(mut s, items.len())
+                path.push(.Index(k))
+                at = items[k].clone()
+            },
+            .Object { keys, values } => {
+                if add && (stop || keys.len() == 0) { path.push(.Key("new")); return .Some(move path) }
+                if keys.len() == 0 { break }
+                let k = next(mut s, keys.len())
+                path.push(.Key(keys[k].clone()))
+                at = values[k].clone()
+            },
+            _ => { break },
+        }
+        if stop && !add { break }
+    }
+    if add || path.len() == 0 { .None } else { .Some(move path) }
+}
+
+test "random edits match the same edits to the parsed value" (seed: u64) {
+    let s = seed
+    let done: u64 = 0
+    for _ in 0..300 {
+        let src = ""
+        let want = ""
+        push_value(mut s, 4, mut src, mut want)
+        let before = parsed(src)?
+        let ignored = ""
+        let json = ""
+        push_value(mut s, 3, mut ignored, mut json)
+        let new = std.json.Value.parse(json)?
+        if random_path(mut s, before, true) is .Some(path) {
+            let out = set(src, path, new)?
+            assert parsed(out)? == model(before, path, 0, .Some(new.clone()))
+            assert comments(out)? == comments(src)?
+            // Taking it out again gives back the same data and comments.
+            let back = remove(out, path)?
+            assert parsed(back)? == before
+            assert comments(back)? == comments(src)?
+            done += 1
+        }
+        if random_path(mut s, before, false) is .Some(path) {
+            assert parsed(set(src, path, new)?)? == model(before, path, 0, .Some(new.clone()))
+            assert parsed(remove(src, path)?)? == model(before, path, 0, .None)
+            done += 1
+        }
+    }
+    assert done > 50
+}
+
+test "random punctuation is refused or edited, never trapped on" (seed: u64) {
+    let s = seed
+    let parts = ["/", "*", "\"", "\\", ",", "[", "]", "{", "}", ":", "\n", "\r", " ", "1", "\"a\"", "//", "/*", "*/"]
+    for _ in 0..3000 {
+        let src = ""
+        for _ in 0..next(mut s, 14) { src.push(parts[next(mut s, parts.len())]) }
+        for kind in 0..4 {
+            let path: Vec<Step> = if kind == 0 { [.Key("a")] } else if kind < 3 { [.Index(kind - 1)] } else { [] }
+            let out = try { set(src, path, 1u64)? } catch {
+            Unclosed { .. } | std.json.Bad { .. } | BadPath.Missing { .. } | BadPath.Mismatch { .. } | BadPath.Duplicate { .. } => { continue }
+        }
+            assert parsed(out)? != .Null
+            let _ = removes(src, path)
+        }
+    }
+}

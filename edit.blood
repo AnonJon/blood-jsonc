@@ -1,0 +1,418 @@
+/// Edits that change one value and leave the rest of the text, comments included, as it was.
+///
+/// An edit finds its place in the blanked text, where only plain JSON is left, then cuts the
+/// original text at the same offsets.
+namespace jsonc
+
+/// One step of a path: a member of an object, or an element of an array counted from 0.
+@derive(Eq, Show)
+pub enum Step { Key { name: str }, Index { at: u64 } }
+
+/// Why a path can't be followed. `step` counts from 0.
+@derive(Copy, Eq, Show)
+pub enum BadPath {
+    /// Nothing is there.
+    Missing { step: u64 },
+    /// A key was used on something other than an object, or an index on something other than an array.
+    Mismatch { step: u64 },
+    /// The object has this key twice; the second is at byte `at`.
+    Duplicate { at: u64 },
+}
+
+/// `text` with the value at `path` set to `value`. An empty path replaces the whole value.
+///
+/// A missing key is added after the object's last member, along with any missing objects on the
+/// way to it. An index equal to the array's length appends. New text follows the indentation, line
+/// breaks and trailing commas around it. Every comment is kept except those inside a value that is
+/// replaced.
+///
+/// Where the text around it is spread over lines, a new object or array is too, except for a short
+/// list of simple values. Otherwise it is written on one line.
+pub fn set<T: std.Json>(text: str, path: [Step], value: T) -> str fails { Unclosed, std.json.Bad, BadPath } {
+    set_json(text, path, std.json.encode(value))?
+}
+
+/// `text` without the member or element at `path`. The path can't be empty.
+///
+/// Its comma goes with it, and so does its line if nothing else is left there. Comments around it
+/// are kept, even one written about it; only comments inside it go.
+pub fn remove(text: str, path: [Step]) -> str fails { Unclosed, std.json.Bad, BadPath } {
+    if path.len() == 0 { fail BadPath.Missing { step: 0 } }
+    let doc = read(text)?
+    let src: [u8] = text
+    let last = path.len() - 1
+    let at = doc.root
+    for i in 0..last {
+        let kids = members(doc.plain, at, path[i], i)?
+        let .Some(k) = find(doc.plain, kids, path[i])? else { fail BadPath.Missing { step: i } }
+        at = kids.items[k].value
+    }
+    let kids = members(doc.plain, at, path[last], last)?
+    let .Some(k) = find(doc.plain, kids, path[last])? else { fail BadPath.Missing { step: last } }
+    let m = kids.items[k]
+    let next = std.json.skip_ws(doc.plain, m.end)
+    let comma = if doc.plain[next] == ',' { Option.Some(next) } else { trailing_comma(doc, m.end, kids.close) }
+
+    if comma is .Some(c) {
+        if first_solid(src, m.end) == c { return splice(text, [cut_out(src, m.start, c + 1)]) }
+        return splice(text, [cut_out(src, m.start, m.end), Cut { from: c, to: c + 1, with: "" }])
+    }
+    if k == 0 { return splice(text, [cut_out(src, m.start, m.end)]) }
+    // The last member has no comma of its own, so the one before it goes.
+    let before = std.json.skip_ws(doc.plain, kids.items[k - 1].end)
+    if skip_blanks(src, before + 1) == m.start {
+        return splice(text, [Cut { from: before, to: m.end, with: "" }])
+    }
+    splice(text, [Cut { from: before, to: before + 1, with: "" }, cut_out(src, m.start, m.end)])
+}
+
+priv struct Source { plain: Vec<u8>, commas: Vec<u64>, root: u64 }
+
+/// An object member or array element. `start` is its key's quote, or `value` in an array.
+@derive(Copy)
+priv struct Member { start: u64, value: u64, end: u64 }
+
+priv struct Members { items: Vec<Member>, close: u64 }
+
+/// Replaces `from..to` with `with`.
+priv struct Cut { from: u64, to: u64, with: str }
+
+priv fn read(text: str) -> Source fails { Unclosed, std.json.Bad } {
+    let plain = std.bytes.of_str(text)
+    let commas = blank_noting_commas(mut plain)?
+    let root = std.json.skip_ws(plain, 0)
+    let end = root
+    std.json.skip_value(plain, mut end)?
+    if std.json.skip_ws(plain, end) != plain.len() {
+        // Something follows the value. The decoder refuses that with the right error.
+        let _ = std.json.decode_bytes<std.json.Value>(plain)?
+    }
+    Source { plain: move plain, commas: move commas, root }
+}
+
+priv fn set_json(text: str, path: [Step], json: str) -> str fails { Unclosed, std.json.Bad, BadPath } {
+    let doc = read(text)?
+    let src: [u8] = text
+    let at = doc.root
+    // Where the member holding the value starts: its key, or the value itself.
+    let start = at
+    for i in 0..path.len() {
+        let kids = members(doc.plain, at, path[i], i)?
+        if find(doc.plain, kids, path[i])? is .Some(k) {
+            at = kids.items[k].value
+            start = kids.items[k].start
+            continue
+        }
+        if path[i] is .Index(n) && n != kids.items.len() { fail BadPath.Missing { step: i } }
+        return insert(text, doc, at, start, kids, path, i, json)?
+    }
+    let end = at
+    std.json.skip_value(doc.plain, mut end)?
+    let with = if on_own_line(src, start) || line_end(src, at) < end {
+        let colon = if start < at && src[at - 1] == ':' { ":" } else { ": " }
+        spread(json, Layout.at(text, doc.plain, start, colon))
+    } else {
+        json.clone()
+    }
+    splice(text, [Cut { from: at, to: end, with }])
+}
+
+/// The members of the container at `open`, which `step` must fit.
+priv fn members(plain: [u8], open: u64, step: Step, i: u64) -> Members fails { std.json.Bad, BadPath } {
+    let object = step is .Key(_)
+    if plain[open] != (if object { '{' } else { '[' }) { fail BadPath.Mismatch { step: i } }
+    let items: Vec<Member> = []
+    let at = std.json.skip_ws(plain, open + 1)
+    while plain[at] != '}' && plain[at] != ']' {
+        let start = at
+        if object {
+            std.json.skip_value(plain, mut at)?
+            at = std.json.skip_ws(plain, std.json.skip_ws(plain, at) + 1)
+        }
+        let value = at
+        std.json.skip_value(plain, mut at)?
+        items.push(Member { start, value, end: at })
+        at = std.json.skip_ws(plain, at)
+        if plain[at] == ',' { at = std.json.skip_ws(plain, at + 1) }
+    }
+    Members { items: move items, close: at }
+}
+
+priv fn find(plain: [u8], kids: Members, step: Step) -> Option<u64> fails { std.json.Bad, BadPath } {
+    match step {
+        .Index(at) => if at < kids.items.len() { .Some(at) } else { .None },
+        .Key(name) => {
+            let hit: Option<u64> = .None
+            for k in 0..kids.items.len() {
+                let start = kids.items[k].start
+                let end = start
+                std.json.skip_value(plain, mut end)?
+                if std.json.key_eq(plain[start + 1..end - 1], name) {
+                    if hit is .Some(_) { fail BadPath.Duplicate { at: start } }
+                    hit = .Some(k)
+                }
+            }
+            hit
+        },
+    }
+}
+
+/// Adds what `path[i..]` names to the end of the container at `open`, whose own key, if it has one,
+/// is at `start`.
+priv fn insert(text: str, doc: Source, open: u64, start: u64, kids: Members, path: [Step], i: u64, json: str) -> str fails { BadPath } {
+    let src: [u8] = text
+    let count = kids.items.len()
+    let tight = count > 0 && {
+        let last = kids.items[count - 1]
+        if path[i] is .Key(_) { src[last.value - 1] == ':' } else { count > 1 && src[last.start - 1] == ',' }
+    }
+    let colon = if tight { ":" } else { ": " }
+    // Where the last thing in the container ends, be it a value, a comma or a comment.
+    let after = kids.close
+    while is_space(src[after - 1]) { after -= 1 }
+    let line = skip_blanks(src, after)
+    // The closing bracket is on a later line, so the new member gets its own.
+    let own_line = line < kids.close
+
+    let key = ""
+    let added = json.clone()
+    let j = path.len()
+    while j > i {
+        j -= 1
+        match path[j] {
+            .Key(name) => {
+                let quoted = std.bytes.Bytes.new()
+                std.json.push_str(mut quoted, name)
+                let label = "${std.text.from_utf8_lossy(quoted)}$colon"
+                if j == i { key = move label } else { added = "{$label$added}" }
+            },
+            .Index(at) => {
+                if j > i {
+                    if at != 0 { fail BadPath.Missing { step: j } }
+                    added = "[$added]"
+                }
+            },
+        }
+    }
+
+    if count == 0 && !own_line && after == open + 1 && on_own_line(src, start) {
+        // `"a": {}` on a line of its own in a text spread over lines: open it up.
+        let whole = if path[i] is .Key(_) { "{$key$added}" } else { "[$added]" }
+        let with = spread(whole, Layout.at(text, doc.plain, start, colon))
+        return splice(text, [Cut { from: open, to: kids.close + 1, with }])
+    }
+
+    let indent = if count > 0 && starts_line(src, kids.items[count - 1].start) {
+        margin(text, kids.items[count - 1].start)
+    } else {
+        "${margin(text, kids.close)}${indent_unit(text, doc.plain)}"
+    }
+    if own_line { added = spread(added, Layout { indent: indent.clone(), ..Layout.at(text, doc.plain, open, colon) }) }
+    added = "$key$added"
+
+    let cuts: Vec<Cut> = []
+    if count > 0 {
+        let end = kids.items[count - 1].end
+        if trailing_comma(doc, end, kids.close) is .Some(_) {
+            added.push(",")
+        } else {
+            cuts.push(Cut { from: end, to: end, with: "," })
+        }
+    }
+    if own_line {
+        cuts.push(Cut { from: line, to: line, with: "${newline_of(text)}$indent$added" })
+    } else if after == open + 1 {
+        cuts.push(Cut { from: after, to: kids.close, with: move added })
+    } else {
+        cuts.push(Cut { from: after, to: after, with: if tight { move added } else { " $added" } })
+    }
+    splice(text, cuts)
+}
+
+/// The longest list of simple values that [[spread]] keeps on one line, in bytes.
+priv const LIST_WIDTH: u64 = 72
+
+/// How to spread a value over lines. `indent` starts the line the value begins on.
+priv struct Layout { indent: str, unit: str, newline: str, colon: str }
+
+/// The layout of `text`, for a value on the line holding `at`.
+priv fn Layout.at(text: str, plain: [u8], at: u64, colon: str) -> Layout {
+    Layout {
+        indent: line_margin(text, at),
+        unit: indent_unit(text, plain),
+        newline: newline_of(text),
+        colon: colon.clone(),
+    }
+}
+
+/// `json` laid out over lines. `json` must be valid.
+priv fn spread(json: str, l: Layout) -> str {
+    let src: [u8] = json
+    let out = std.bytes.Bytes.with_capacity(src.len() * 2)
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < src.len() {
+        let c = src[i]
+        if c == '"' {
+            let end = string_end(src, i)
+            out.push_bytes(src[i..end])
+            i = end
+            continue
+        }
+        i += 1
+        if is_space(c) { continue }
+        if c == ':' {
+            out.push_str(l.colon)
+            continue
+        }
+        if c == '{' || c == '[' {
+            let next = first_solid(src, i)
+            if src[next] == '}' || src[next] == ']' {
+                out.push_byte(c)
+                out.push_byte(src[next])
+                i = next + 1
+                continue
+            }
+            if c == '[' && short_list(src, i - 1) is .Some(list) {
+                out.push_str(list.0)
+                i = list.1
+                continue
+            }
+            depth += 1
+        }
+        if c == '}' || c == ']' {
+            depth -= 1
+            push_line(mut out, l, depth)
+        }
+        out.push_byte(c)
+        if c == '{' || c == '[' || c == ',' { push_line(mut out, l, depth) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn push_line(mut out: std.bytes.Bytes, l: Layout, depth: u64) {
+    out.push_str(l.newline)
+    out.push_str(l.indent)
+    for _ in 0..depth { out.push_str(l.unit) }
+}
+
+/// The array at `open` on one line and where it ends, if it holds only simple values and fits.
+priv fn short_list(src: [u8], open: u64) -> Option<(str, u64)> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let i = open + 1
+    while out.len() < LIST_WIDTH {
+        let c = src[i]
+        if c == '{' || c == '[' { return .None }
+        if c == '"' {
+            let end = string_end(src, i)
+            out.push_bytes(src[i..end])
+            i = end
+            continue
+        }
+        i += 1
+        if is_space(c) { continue }
+        out.push_byte(c)
+        if c == ',' { out.push_byte(' ') }
+        if c == ']' { return if out.len() <= LIST_WIDTH { .Some((std.text.from_utf8_lossy(out), i)) } else { .None } }
+    }
+    .None
+}
+
+priv fn trailing_comma(doc: Source, from: u64, to: u64) -> Option<u64> {
+    for c in doc.commas {
+        if c >= from && c < to { return .Some(c) }
+    }
+    .None
+}
+
+/// Removes `from..to` with its whole line if that would be left empty, else with the blanks that
+/// would be left doubled or at the end of the line.
+priv fn cut_out(src: [u8], from: u64, to: u64) -> Cut {
+    let end = skip_blanks(src, to)
+    if !at_break(src, end) { return Cut { from, to: end, with: "" } }
+    let start = blanks_before(src, from)
+    if starts_line(src, from) { return Cut { from: start, to: end + break_len(src, end), with: "" } }
+    Cut { from: start, to: end, with: "" }
+}
+
+/// Applies cuts that are in order and don't overlap.
+priv fn splice(text: str, cuts: [Cut]) -> str {
+    let src: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(src.len() + 64)
+    let at: u64 = 0
+    for cut in cuts {
+        out.push_bytes(src[at..cut.from])
+        out.push_str(cut.with)
+        at = cut.to
+    }
+    out.push_bytes(src[at..])
+    // Cuts fall next to ASCII, so this never replaces anything.
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn at_break(src: [u8], at: u64) -> bool { at < src.len() && (src[at] == '\n' || src[at] == '\r') }
+
+/// The length of the line break at `at`: 2 for `\r\n`.
+priv fn break_len(src: [u8], at: u64) -> u64 {
+    if src[at] == '\r' && at + 1 < src.len() && src[at + 1] == '\n' { 2 } else { 1 }
+}
+
+priv fn first_solid(src: [u8], from: u64) -> u64 {
+    let i = from
+    while i < src.len() && is_space(src[i]) { i += 1 }
+    i
+}
+
+priv fn skip_blanks(src: [u8], from: u64) -> u64 {
+    let i = from
+    while i < src.len() && (src[i] == ' ' || src[i] == '\t') { i += 1 }
+    i
+}
+
+priv fn blanks_before(src: [u8], at: u64) -> u64 {
+    let i = at
+    while i > 0 && (src[i - 1] == ' ' || src[i - 1] == '\t') { i -= 1 }
+    i
+}
+
+/// Whether only blanks come before `at` on its line.
+priv fn starts_line(src: [u8], at: u64) -> bool {
+    let i = blanks_before(src, at)
+    i == 0 || at_break(src, i - 1)
+}
+
+/// Whether `at` starts an indented line, as a member of a container spread over lines does.
+priv fn on_own_line(src: [u8], at: u64) -> bool { blanks_before(src, at) > 0 && starts_line(src, at) }
+
+/// The blanks just before `at`.
+priv fn margin(text: str, at: u64) -> str { text[blanks_before(text, at)..at].clone() }
+
+/// The blanks that start the line holding `at`.
+priv fn line_margin(text: str, at: u64) -> str {
+    let src: [u8] = text
+    let i = at
+    while i > 0 && !at_break(src, i - 1) { i -= 1 }
+    text[i..skip_blanks(src, i)].clone()
+}
+
+/// The line break `text` uses first, or `\n`.
+priv fn newline_of(text: str) -> str {
+    let at = line_end(text, 0)
+    if at == text.len() { "\n" } else { text[at..at + break_len(text, at)].clone() }
+}
+
+/// One level of indentation: that of the first indented line, or two spaces.
+priv fn indent_unit(text: str, plain: [u8]) -> str {
+    let src: [u8] = text
+    for i in 1..src.len() {
+        if at_break(src, i - 1) {
+            let end = skip_blanks(src, i)
+            // A comment is blank in `plain`, so lines that start with one don't count.
+            if end > i && end < src.len() && !at_break(src, end) && plain[end] == src[end] {
+                return if src[i] == '\t' { "\t" } else { text[i..end].clone() }
+            }
+        }
+    }
+    "  "
+}

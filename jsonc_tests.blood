@@ -1,0 +1,197 @@
+namespace jsonc
+
+@derive(std.Json)
+struct Config { name: str, port: u64, tags: Vec<str> }
+
+/// Whether Blood's JSON parser takes the converted text.
+priv fn accepted(text: str) -> bool fails { Unclosed } {
+    let plain = to_json(text)?
+    try { std.json.format_pretty(plain)? } catch { std.json.Bad { .. } => { return false } }
+    true
+}
+
+test "plain JSON is unchanged" {
+    let text = "{\"a\": [1, -2.5e3, true, null], \"b\": {}}\n"
+    assert to_json(text)? == text
+    assert to_json("")? == ""
+}
+
+test "line comments become spaces" {
+    assert to_json("1 // hi")? == "1      "
+    assert to_json("//\n1")? == "  \n1"
+    assert to_json("// a\r\n1")? == "    \r\n1"
+    assert to_json("// a\r1")? == "    \r1"
+}
+
+test "block comments become spaces and keep line breaks" {
+    assert to_json("[/* x */1]")? == "[       1]"
+    assert to_json("/* a\n b */1")? == "    \n     1"
+    assert to_json("/**/1")? == "    1"
+    assert to_json("/***/1")? == "     1"
+    assert to_json("/* // */1")? == "        1"
+}
+
+test "block comments do not nest" {
+    assert !accepted("/* /* */ */ 1")?
+}
+
+test "a comment does not join the tokens around it" {
+    assert to_json("1/**/2")? == "1    2"
+    assert !accepted("1/**/2")?
+}
+
+test "trailing commas become spaces" {
+    assert to_json("[1,]")? == "[1 ]"
+    assert to_json("{\"a\":1,}")? == "{\"a\":1 }"
+    assert to_json("[[1,],]")? == "[[1 ] ]"
+    assert to_json("[\"a\",]")? == "[\"a\" ]"
+    assert to_json("[1, // last\n]")? == "[1         \n]"
+    assert to_json("[1 /* a */ , /* b */ ]")? == "[1                   ]"
+}
+
+test "misplaced commas are still refused" {
+    for text in ["[,]", "{,}", "[1,,]", "[,1]", "[1,,2]", "{\"a\":,}", ",", "1,"] {
+        assert to_json(text)? == text
+        assert !accepted(text)?
+    }
+}
+
+test "strings are left alone" {
+    for text in [
+        "\"http://example.com\"",
+        "\"/* no */\"",
+        "\",]\"",
+        "\"a\\\"// b\"",
+        "\"\\\\\"",
+        "{\"//\": \"/*\"}",
+    ] {
+        assert to_json(text)? == text
+        assert accepted(text)?
+    }
+    // The string ends after the escaped backslash, so this is a comment.
+    assert to_json("\"\\\\\"// b")? == "\"\\\\\"    "
+}
+
+test "text outside ASCII" {
+    assert to_json("\"é // 日本\"")? == "\"é // 日本\""
+    // é is two bytes and each 日本 character is three.
+    assert to_json("/*é*/1")? == "      1"
+    assert to_json("1//日本\n")? == "1        \n"
+}
+
+test "a leading byte order mark becomes spaces" {
+    assert to_json("\u{FEFF}[1]")? == "   [1]"
+}
+
+test "an unclosed block comment is an error at its start" {
+    for text in ["[1, /* oops", "[1, /*", "[1, /*/", "[1, /* *"] {
+        let at = try { to_json(text)?.len() + 100 } catch { Unclosed { at } => at }
+        assert at == 4
+    }
+}
+
+test "broken input is passed on, not trapped on" {
+    for text in ["\"abc", "\"abc\\", "\"", "/", "1 /", "[1 / 2]", "[1,"] {
+        assert to_json(text)? == text
+        assert !accepted(text)?
+    }
+}
+
+test "decode reads a commented config" {
+    let c = decode<Config>("""
+        {
+            // Where to listen.
+            "name": "api", /* not "web" */
+            "port": 8080,
+            "tags": ["a", "b",],
+        }
+        """)?
+    assert c.name == "api"
+    assert c.port == 8080
+    assert c.tags == ["a", "b"]
+}
+
+test "decode errors point into the original text" {
+    let text = "{\"name\": \"api\", /* é */ \"port\": \"x\", \"tags\": []}"
+    let at = try { decode<Config>(text)?.port } catch {
+        std.json.Bad { at, .. } => at,
+        Unclosed { .. } => 0,
+    }
+    assert at == text.find("\"x\"")?
+}
+
+// Randomized tests. `next` is a small generator so a failing seed replays exactly.
+@overflow(wrap)
+priv fn next(mut state: u64, below: u64) -> u64 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    (state >> 33) % below
+}
+
+/// Adds a random gap to `src`, and what it should turn into to `want`.
+priv fn push_gap(mut s: u64, mut src: str, mut want: str) {
+    for _ in 0..next(mut s, 3) {
+        let pick = next(mut s, 5)
+        if pick == 0 { src.push("// \", ] /* é\n"); want.push("             \n") }
+        if pick == 1 { src.push("/* // \" ,\n} */"); want.push("         \n    ") }
+        if pick == 2 { src.push(" "); want.push(" ") }
+        if pick == 3 { src.push("\r\n"); want.push("\r\n") }
+        if pick == 4 { src.push("/**/"); want.push("    ") }
+    }
+}
+
+priv fn push_both(text: str, mut src: str, mut want: str) { src.push(text); want.push(text) }
+
+/// Adds a random value with gaps and trailing commas to `src`, and its plain form to `want`.
+priv fn push_value(mut s: u64, depth: u64, mut src: str, mut want: str) {
+    push_gap(mut s, mut src, mut want)
+    let kind = next(mut s, if depth == 0 { 4 } else { 6 })
+    if kind == 0 { push_both("-12.5", mut src, mut want) }
+    if kind == 1 { push_both("true", mut src, mut want) }
+    if kind == 2 { push_both("\"a//b/*c*/,]\\\"\\\\\"", mut src, mut want) }
+    if kind == 3 { push_both("\"日本\"", mut src, mut want) }
+    if kind >= 4 {
+        let object = kind == 5
+        push_both(if object { "{" } else { "[" }, mut src, mut want)
+        let count = next(mut s, 4)
+        for i in 0..count {
+            if i > 0 { push_both(",", mut src, mut want) }
+            if object {
+                push_gap(mut s, mut src, mut want)
+                push_both("\"k$i\"", mut src, mut want)
+                push_gap(mut s, mut src, mut want)
+                push_both(":", mut src, mut want)
+            }
+            push_value(mut s, depth - 1, mut src, mut want)
+        }
+        if count > 0 && next(mut s, 2) == 0 { src.push(","); want.push(" ") }
+        push_gap(mut s, mut src, mut want)
+        push_both(if object { "}" } else { "]" }, mut src, mut want)
+    }
+    push_gap(mut s, mut src, mut want)
+}
+
+test "random commented JSON becomes the same JSON without them" (seed: u64) {
+    let s = seed
+    for _ in 0..200 {
+        let src = ""
+        let want = ""
+        push_value(mut s, 4, mut src, mut want)
+        assert to_json(src)? == want
+        assert accepted(src)?
+    }
+}
+
+test "random punctuation keeps its length and line breaks" (seed: u64) {
+    let s = seed
+    let parts = ["/", "*", "\"", "\\", ",", "[", "]", "{", "}", ":", "\n", "\r", " ", "1", "é"]
+    for _ in 0..2000 {
+        let src = ""
+        for _ in 0..next(mut s, 24) { src.push(parts[next(mut s, parts.len())]) }
+        let out = to_json(src) ?? src.clone()
+        assert out.len() == src.len()
+        for i in 0..src.len() {
+            let (a, b) = (src.byte(i), out.byte(i))
+            assert a == b || (b == ' ' && a != '\n' && a != '\r')
+        }
+    }
+}

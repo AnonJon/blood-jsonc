@@ -1,0 +1,112 @@
+/// JSON with `//` and `/* */` comments and trailing commas, as in `tsconfig.json`.
+///
+/// Comments and trailing commas become spaces rather than being removed, so the output has the
+/// same length and line breaks as the input and a `std.json.Bad.at` points into the original.
+namespace jsonc
+
+/// A `/*` comment that never ends. `at` is the byte offset of its `/`.
+@derive(Copy, Eq, Show)
+pub struct Unclosed { pub at: u64 }
+
+/// Decodes a `T` from JSONC text. Offsets in either error are offsets into `text`.
+pub fn decode<T: std.Json>(text: str) -> T fails { Unclosed, std.json.Bad } {
+    let plain = to_json(text)?
+    std.json.decode<T>(plain)?
+}
+
+/// Plain JSON with the same length and line breaks as `text`.
+///
+/// This does not check the JSON itself: anything that isn't a comment, a trailing comma or a
+/// leading byte order mark is copied as it stands, for the JSON decoder to accept or refuse.
+pub fn to_json(text: str) -> str fails { Unclosed } {
+    let out = std.bytes.of_str(text)
+    blank(mut out)?
+    // Only whole characters are blanked, so this never replaces anything.
+    std.text.from_utf8_lossy(out)
+}
+
+/// Blanks comments, trailing commas and a leading byte order mark in place. If it fails, `bytes`
+/// may already be partly blanked.
+pub fn blank(mut bytes: Vec<u8>) fails { Unclosed } {
+    let _ = blank_noting_commas(mut bytes)?
+}
+
+/// [[blank]], returning where the trailing commas were.
+priv fn blank_noting_commas(mut bytes: Vec<u8>) -> Vec<u64> fails { Unclosed } {
+    let commas: Vec<u64> = []
+    let n = bytes.len()
+    let i: u64 = 0
+    if n >= 3 && bytes[0] == 0xEFu8 && bytes[1] == 0xBBu8 && bytes[2] == 0xBFu8 {
+        blank_range(mut bytes, 0, 3)
+        i = 3
+    }
+    // The last byte that was neither whitespace nor in a comment.
+    let prev: u8 = 0
+    // A comma that follows a value, until something other than a closing bracket follows it.
+    let comma: Option<u64> = .None
+    while i < n {
+        let c = bytes[i]
+        if is_space(c) {
+            i += 1
+            continue
+        }
+        if c == '/' && i + 1 < n && (bytes[i + 1] == '/' || bytes[i + 1] == '*') {
+            let end = if bytes[i + 1] == '/' { line_end(bytes, i + 2) } else { block_end(bytes, i)? }
+            blank_range(mut bytes, i, end)
+            i = end
+            continue
+        }
+        if c == '}' || c == ']' {
+            if comma is .Some(at) {
+                bytes[at] = ' '
+                commas.push(at)
+            }
+        }
+        comma = if c == ',' && ends_value(prev) { .Some(i) } else { .None }
+        prev = c
+        i = if c == '"' { string_end(bytes, i) } else { i + 1 }
+    }
+    commas
+}
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+/// Whether `prev` can end a value. A comma after `[`, `{`, `,` or `:`, or at the start, is a
+/// mistake rather than a trailing comma, so it is left for the decoder to refuse.
+priv fn ends_value(prev: u8) -> bool {
+    !(prev == 0 || prev == '[' || prev == '{' || prev == ',' || prev == ':')
+}
+
+/// Turns `from..to` into spaces, keeping line breaks.
+priv fn blank_range(mut bytes: Vec<u8>, from: u64, to: u64) {
+    for i in from..to {
+        if bytes[i] != '\n' && bytes[i] != '\r' { bytes[i] = ' ' }
+    }
+}
+
+/// The line break at or after `from`, or the end of the input.
+priv fn line_end(bytes: [u8], from: u64) -> u64 {
+    let i = from
+    while i < bytes.len() && bytes[i] != '\n' && bytes[i] != '\r' { i += 1 }
+    i
+}
+
+/// Just past the `*/` closing the comment that opens at `open`.
+priv fn block_end(bytes: [u8], open: u64) -> u64 fails { Unclosed } {
+    let i = open + 2
+    while i + 1 < bytes.len() {
+        if bytes[i] == '*' && bytes[i + 1] == '/' { return i + 2 }
+        i += 1
+    }
+    fail Unclosed { at: open }
+}
+
+/// Just past the quote closing the string that opens at `open`, or the end of the input.
+priv fn string_end(bytes: [u8], open: u64) -> u64 {
+    let i = open + 1
+    while i < bytes.len() {
+        if bytes[i] == '"' { return i + 1 }
+        i += if bytes[i] == '\\' { 2 } else { 1 }
+    }
+    bytes.len()
+}
