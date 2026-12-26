@@ -103,8 +103,8 @@ anything that derives `std.Json`, or a `std.json.Value`.
 
 ## Compatibility
 
-Tested with Blood 0.0.19 on macOS (arm64) and Linux (x86-64 and arm64). Blood is pre-alpha, so
-later compilers may need changes.
+Tested with Blood 0.0.19 on macOS (arm64) and Linux (x86-64 and arm64), and with 0.0.24 on macOS.
+Blood is pre-alpha, so later compilers may need changes.
 
 ```sh
 blood test
