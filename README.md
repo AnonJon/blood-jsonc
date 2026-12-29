@@ -1,5 +1,7 @@
 # jsonc
 
+[![BloodPkg](https://bloodpkg.org/badge/anonjon/blood-jsonc.svg)](https://bloodpkg.org/pkg/anonjon/blood-jsonc/)
+
 Reads and edits JSON with comments and trailing commas in [Blood](https://blood-lang.org), the
 format of `tsconfig.json` and many editor settings files. Edits keep the comments and the layout.
 
